@@ -183,7 +183,16 @@ pub fn kill_candidates(
 /// Volá se výhradně po potvrzení uživatele v dialogu (invariant 2).
 #[tauri::command]
 pub fn terminate(pids: Vec<u32>, state: State<'_, AppState>) -> Vec<TerminateOutcome> {
-    let info = state.provider.info();
+    terminate_with(state.provider.as_ref(), pids)
+}
+
+/// Tělo příkazu bez Tauri stavu, aby se dalo testovat přímo.
+///
+/// Seznam PIDů posílá frontend, takže se mu nedá věřit: PID se musí dohledat
+/// v tom, co opravdu běží, a chráněný proces se odmítne ještě před voláním
+/// provideru.
+fn terminate_with(provider: &dyn SystemProvider, pids: Vec<u32>) -> Vec<TerminateOutcome> {
+    let info = provider.info();
 
     if !info.can_write {
         return pids
@@ -197,19 +206,31 @@ pub fn terminate(pids: Vec<u32>, state: State<'_, AppState>) -> Vec<TerminateOut
             .collect();
     }
 
-    // Jméno k PID se dohledá jen pro hlášku; když se seznam mezitím změnil,
-    // není to důvod operaci odmítnout.
-    let running = state.provider.processes().unwrap_or_default();
+    let running = provider.processes().unwrap_or_default();
 
     pids.into_iter()
         .map(|pid| {
-            let name = running
-                .iter()
-                .find(|process| process.pid == pid)
-                .map(|process| process.name.clone())
-                .unwrap_or_else(|| "neznámý".to_string());
+            let Some(process) = running.iter().find(|process| process.pid == pid) else {
+                return TerminateOutcome {
+                    pid,
+                    name: "neznámý".to_string(),
+                    ok: false,
+                    message: "Proces s tímto PID už neběží.".to_string(),
+                };
+            };
 
-            match state.provider.terminate(pid) {
+            let name = process.name.clone();
+
+            if crate::provider::is_protected(&process.name) {
+                return TerminateOutcome {
+                    pid,
+                    name,
+                    ok: false,
+                    message: "Chráněný systémový proces nelze ukončit.".to_string(),
+                };
+            }
+
+            match provider.terminate(pid) {
                 Ok(()) => TerminateOutcome {
                     pid,
                     name,
@@ -363,5 +384,88 @@ mod tests {
         let unlock = state.bundle.find("unlock").unwrap();
 
         assert!(candidates_for(unlock, &running).is_empty());
+    }
+
+    #[test]
+    fn chraneny_pid_se_odmitne_a_proces_bezi_dal() {
+        let provider = MockProvider::new();
+
+        let out = terminate_with(&provider, vec![1204]);
+
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].ok, "chráněný proces prošel: {}", out[0].message);
+        assert!(
+            provider.processes().unwrap().iter().any(|p| p.pid == 1204),
+            "chráněný proces po odmítnutí neběží"
+        );
+    }
+
+    #[test]
+    fn neznamy_pid_se_odmitne() {
+        let provider = MockProvider::new();
+
+        let out = terminate_with(&provider, vec![999_999]);
+
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].ok);
+    }
+
+    #[test]
+    fn bezny_kandidat_se_ukonci() {
+        let provider = MockProvider::new();
+
+        let out = terminate_with(&provider, vec![5104]);
+
+        assert_eq!(out.len(), 1);
+        assert!(out[0].ok, "běžný proces nešel ukončit: {}", out[0].message);
+        assert!(!provider.processes().unwrap().iter().any(|p| p.pid == 5104));
+    }
+
+    /// Provider, který by ukončil cokoli (jako budoucí zápisový Windows
+    /// provider): ochranu tak musí zajistit samotný příkaz, ne provider.
+    struct Povolny {
+        inner: MockProvider,
+        ukonceno: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl SystemProvider for Povolny {
+        fn info(&self) -> crate::provider::ProviderInfo {
+            self.inner.info()
+        }
+        fn metrics(&self) -> Result<crate::provider::Metrics, crate::provider::ProviderError> {
+            self.inner.metrics()
+        }
+        fn processes(&self) -> Result<Vec<ProcessInfo>, crate::provider::ProviderError> {
+            self.inner.processes()
+        }
+        fn known_paths(&self) -> BTreeMap<String, String> {
+            self.inner.known_paths()
+        }
+        fn target_available(&self, kind: &str, target: &str) -> bool {
+            self.inner.target_available(kind, target)
+        }
+        fn launch(&self, kind: &str, target: &str, args: &[String]) -> Result<(), crate::provider::ProviderError> {
+            self.inner.launch(kind, target, args)
+        }
+        fn terminate(&self, pid: u32) -> Result<(), crate::provider::ProviderError> {
+            self.ukonceno.lock().unwrap().push(pid);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prikaz_nepusti_chraneny_ani_neznamy_pid_k_provideru() {
+        let provider = Povolny {
+            inner: MockProvider::new(),
+            ukonceno: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let out = terminate_with(&provider, vec![1204, 999_999]);
+
+        assert!(out.iter().all(|o| !o.ok));
+        assert!(
+            provider.ukonceno.lock().unwrap().is_empty(),
+            "provider dostal PID, který měl příkaz odmítnout"
+        );
     }
 }
