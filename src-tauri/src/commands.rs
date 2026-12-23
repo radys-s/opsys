@@ -444,7 +444,12 @@ mod tests {
         fn target_available(&self, kind: &str, target: &str) -> bool {
             self.inner.target_available(kind, target)
         }
-        fn launch(&self, kind: &str, target: &str, args: &[String]) -> Result<(), crate::provider::ProviderError> {
+        fn launch(
+            &self,
+            kind: &str,
+            target: &str,
+            args: &[String],
+        ) -> Result<(), crate::provider::ProviderError> {
             self.inner.launch(kind, target, args)
         }
         fn terminate(&self, pid: u32) -> Result<(), crate::provider::ProviderError> {
